@@ -1,0 +1,79 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+# Only `app` is a package. Without this, setuptools also tries to ship
+# `alembic` and `storage` and refuses to build.
+include = ["app*"]
+
+[project]
+name = "archivist-backend"
+version = "0.1.0"
+description = "Local-first document intelligence: hybrid retrieval RAG over your own files"
+requires-python = ">=3.12"
+
+dependencies = [
+    # web
+    "fastapi>=0.168",
+    "uvicorn[standard]>=0.54",
+    "python-multipart>=0.0.20",
+    "slowapi>=0.1.10",
+    # config & validation
+    "pydantic>=2.14",
+    "pydantic-settings>=2.16",
+    "email-validator>=2.4",
+    # auth
+    "pyseto>=1.10",
+    "argon2-cffi>=25.1",
+    # persistence
+    "sqlalchemy>=2.1",
+    "alembic>=1.20",
+    # async work
+    "celery>=5.7",
+    "redis>=8.2",
+    # retrieval
+    "faiss-cpu>=1.16",
+    "qdrant-client>=1.20",
+    "numpy>=2.0",
+    # document parsing
+    "pypdf>=6.0",
+    "python-docx>=1.2",
+    # inference client
+    "httpx>=0.28",
+    # observability
+    "structlog>=26.0",
+    "prometheus-client>=0.26",
+]
+
+[project.optional-dependencies]
+# Cross-encoder reranking. Pulls torch (~250MB) -- opt in only if you want it;
+# the default reranker needs no extra dependency. See docs/RETRIEVAL.md.
+rerank = ["sentence-transformers>=6.3"]
+postgres = ["psycopg[binary]>=3.2"]
+dev = [
+    "pytest>=9.0",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=5.0",
+    "ruff>=0.6",
+    "httpx>=0.28",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+exclude = ["alembic/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC", "S"]
+ignore = ["S101"]  # assert is fine in tests
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.coverage.run]
+source = ["app"]
+omit = ["*/__init__.py", "app/workers/celery_app.py"]

@@ -1,0 +1,129 @@
+# Full stack. Everything local; nothing phones home.
+#
+#   cp backend/.env.example backend/.env
+#   python -c "import base64,secrets;print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
+#   # paste into PASETO_KEY, then:
+#   docker compose up -d
+#
+# Ollama runs on the HOST, not in Compose: it manages GPU access and a model
+# cache that you do not want to rebuild per container. Containers reach it at
+# host.docker.internal.
+
+name: archivist
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: archivist
+      POSTGRES_PASSWORD: archivist
+      POSTGRES_DB: archivist
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U archivist"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.4
+    volumes:
+      - qdrantdata:/qdrant/storage
+    ports:
+      - "6333:6333"   # dashboard at http://localhost:6333/dashboard
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    env_file: ./backend/.env
+    environment:
+      DATABASE_URL: postgresql+psycopg://archivist:archivist@db:5432/archivist
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      CELERY_TASK_ALWAYS_EAGER: "false"
+      VECTOR_BACKEND: qdrant
+      QDRANT_URL: http://qdrant:6333
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      CORS_ORIGINS: http://localhost:8080
+    volumes:
+      - uploads:/app/storage
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    command: >
+      sh -c "alembic upgrade head &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    restart: unless-stopped
+
+  worker:
+    build: ./backend
+    env_file: ./backend/.env
+    environment:
+      DATABASE_URL: postgresql+psycopg://archivist:archivist@db:5432/archivist
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      CELERY_TASK_ALWAYS_EAGER: "false"
+      VECTOR_BACKEND: qdrant
+      QDRANT_URL: http://qdrant:6333
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+    volumes:
+      - uploads:/app/storage   # shared: the worker reads the file the API wrote
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      redis: { condition: service_healthy }
+      db: { condition: service_healthy }
+    # One worker, one task at a time: embedding is CPU-bound and more
+    # concurrency only makes every document slower.
+    command: celery -A app.workers.celery_app.celery worker --loglevel=info --concurrency=1
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  n8n:
+    image: n8nio/n8n:latest
+    ports:
+      - "5678:5678"
+    environment:
+      N8N_SECURE_COOKIE: "false"
+      GENERIC_TIMEZONE: UTC
+      ARCHIVIST_API_KEY: ${ARCHIVIST_API_KEY:-}
+      ARCHIVIST_NOTEBOOK_ID: ${ARCHIVIST_NOTEBOOK_ID:-}
+      DIGEST_RECIPIENT: ${DIGEST_RECIPIENT:-}
+    volumes:
+      - n8ndata:/home/node/.n8n
+      - ./n8n/workflows:/workflows:ro
+      - ./n8n/inbox:/data/inbox
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
+  qdrantdata:
+  uploads:
+  n8ndata:

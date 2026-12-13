@@ -1,0 +1,83 @@
+{
+  "name": "Archivist - Scheduled question digest",
+  "meta": {
+    "description": "Asks a notebook a standing set of questions on a schedule and emails the cited answers. Useful for monitoring a corpus that keeps growing: same questions, fresh sources."
+  },
+  "nodes": [
+    {
+      "parameters": {
+        "rule": { "interval": [{ "field": "cronExpression", "expression": "0 7 * * 1" }] }
+      },
+      "id": "cron",
+      "name": "Every Monday 07:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-240, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Standing questions. Edit this list rather than the workflow shape.\nconst questions = [\n  'What new requirements appeared in the latest documents?',\n  'Which deadlines are mentioned, and what are the dates?',\n  'What documents or evidence am I asked to provide?',\n];\nreturn questions.map(q => ({ json: { question: q } }));"
+      },
+      "id": "questions",
+      "name": "Standing questions",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-40, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://host.docker.internal:8077/api/v1/notebooks/{{ $env.ARCHIVIST_NOTEBOOK_ID }}/ask",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-API-Key", "value": "={{ $env.ARCHIVIST_API_KEY }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ question: $json.question }) }}",
+        "options": { "timeout": 300000, "batching": { "batch": { "batchSize": 1, "batchInterval": 2000 } } }
+      },
+      "id": "ask",
+      "name": "Ask Archivist",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [180, 0],
+      "notes": "Serialised one at a time with a 5-minute timeout: a local CPU model answers in tens of seconds and parallel calls would queue behind each other anyway."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Fold the answers into one plain-text digest, keeping citations inline so\n// the recipient can verify each claim against a named file and page.\nconst lines = [];\nfor (const item of $input.all()) {\n  const d = item.json;\n  lines.push(`Q: ${d.question}`);\n  lines.push(`A: ${d.answer}`);\n  if (d.citations?.length) {\n    for (const c of d.citations) {\n      const pages = c.page_from === c.page_to ? `p.${c.page_from}` : `pp.${c.page_from}-${c.page_to}`;\n      lines.push(`   [${c.marker}] ${c.document_name} ${pages}`);\n    }\n  } else {\n    lines.push('   (no citations - unverified, treat with care)');\n  }\n  lines.push('');\n}\nreturn [{ json: { digest: lines.join('\\n'), asked: $input.all().length } }];"
+      },
+      "id": "digest",
+      "name": "Build digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [400, 0]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $env.DIGEST_RECIPIENT }}",
+        "subject": "=Archivist digest - {{ $now.format('yyyy-MM-dd') }}",
+        "emailType": "text",
+        "message": "={{ $json.digest }}",
+        "options": {}
+      },
+      "id": "mail",
+      "name": "Email the digest",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [620, 0],
+      "notes": "Swap for any channel: Slack, Telegram, a file write. The digest is plain text on purpose."
+    }
+  ],
+  "connections": {
+    "Every Monday 07:00": { "main": [[{ "node": "Standing questions", "type": "main", "index": 0 }]] },
+    "Standing questions": { "main": [[{ "node": "Ask Archivist", "type": "main", "index": 0 }]] },
+    "Ask Archivist": { "main": [[{ "node": "Build digest", "type": "main", "index": 0 }]] },
+    "Build digest": { "main": [[{ "node": "Email the digest", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "pinData": {}
+}

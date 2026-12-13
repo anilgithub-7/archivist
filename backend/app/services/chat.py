@@ -1,0 +1,256 @@
+"""Grounded question answering with verifiable citations.
+
+The contract with the model is deliberately narrow: it sees numbered sources
+and must answer only from them, marking each claim with the source number it
+came from. Anything it cannot support, it declines.
+
+Two things make the citations trustworthy rather than decorative:
+
+  1. The numbers in the prompt map to real chunk ids held server-side, so a
+     rendered citation always resolves to a passage the user can open.
+  2. Numbers the model invents -- a [7] when six sources were supplied -- are
+     discarded during parsing. A fabricated citation is worse than none,
+     because it looks checked.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from app.core.config import Settings
+from app.llm.base import ChatTurn, LLMProvider
+from app.retrieval.base import ScoredChunk
+
+CITATION = re.compile(r"\[(\d{1,2})\]")
+
+#: A small local model needs the citation format demonstrated, not merely
+#: described. The one-shot example below exists because a 3B model given only
+#: the rule "mark every claim with [n]" produced correct answers with zero
+#: brackets -- see docs/RETRIEVAL.md for the before/after.
+SYSTEM_PROMPT = """\
+You answer questions using only the numbered sources provided.
+
+CITATION FORMAT IS MANDATORY. Every sentence that states a fact must end with
+the source number in square brackets. An answer containing no brackets is
+wrong, however correct its content.
+
+Worked example, for format only. Given a source reading "Bachelor of Science in
+Geology, University of Otago, completed March 2019." numbered [1], and the
+question "Where did she study, and when did she finish?", the entire correct
+output is exactly this one line:
+
+She studied Geology at the University of Otago [1], finishing in March 2019 [1].
+
+Rules:
+- Use only the sources. Never add outside knowledge.
+- End every factual sentence with [n] naming the source it came from.
+- Answer every part of the question. If it asks for dates, give the dates.
+- Quote names, numbers and dates exactly as the source writes them.
+- If the sources lack the answer, say what is missing. Do not guess.
+- Output the answer prose and nothing else. Never write the words "Sources:",
+  "Question:" or "Answer:", and never repeat the source list back.
+- Be concise. Do not restate the question or narrate your process.
+"""
+
+#: Scaffolding a small model sometimes copies out of the prompt. Stripped
+#: defensively: the instruction above usually suffices, but a 3B model imitating
+#: the surrounding format is a failure mode worth guarding rather than trusting.
+_ANSWER_LABEL = re.compile(r"(?im)^[ \t]*answer[ \t]*:[ \t]*")
+# MULTILINE matters: without it `^` only matches at position 0, so an echoed
+# "Question:" line preceded by anything at all goes undetected and the block
+# is left in the reply. `.match()` against a single line is unaffected.
+_SCAFFOLD_LINE = re.compile(r"(?im)^[ \t]*(?:sources?|question)[ \t]*:")
+_SOURCE_LINE = re.compile(r"^[ \t]*\[\d{1,2}\]")
+
+
+def strip_prompt_leakage(answer: str) -> str:
+    """Remove echoed prompt scaffolding from a reply.
+
+    Two shapes seen in practice:
+      1. the whole block is replayed, ending in "Answer: <real answer>";
+      2. only a "Sources:" header and the numbered list are prepended.
+
+    The "Answer:" split is applied only when what precedes it actually looks
+    like scaffolding, so a legitimate answer that happens to contain the word
+    is never truncated.
+    """
+    cleaned = answer.strip()
+
+    labels = list(_ANSWER_LABEL.finditer(cleaned))
+    if labels:
+        head = cleaned[: labels[-1].start()]
+        looks_echoed = bool(
+            _SCAFFOLD_LINE.search(head) or _SOURCE_LINE.search(head) or not head.strip()
+        )
+        if looks_echoed:
+            tail = cleaned[labels[-1].end() :].strip()
+            if tail:
+                return tail
+
+    lines = cleaned.splitlines()
+    while lines and _SCAFFOLD_LINE.match(lines[0]):
+        lines.pop(0)
+        while lines and _SOURCE_LINE.match(lines[0]):
+            lines.pop(0)
+    stripped = "\n".join(lines).strip()
+    # Falling back to the original keeps a genuine answer that merely opens
+    # with the word "Sources:" intact.
+    return stripped or cleaned
+
+
+NO_CONTEXT_REPLY = (
+    "I have nothing to answer from. This notebook has no indexed passages that "
+    "match your question - either no documents have finished processing, or the "
+    "question is about something they do not cover."
+)
+
+
+@dataclass
+class Citation:
+    """One source the answer actually referenced."""
+
+    marker: int
+    chunk_id: str
+    document_id: str
+    document_name: str
+    page_from: int
+    page_to: int
+    snippet: str
+    score: float
+    retrievers: dict[str, int] = field(default_factory=dict)
+
+    def as_dict(self) -> dict:
+        return {
+            "marker": self.marker,
+            "chunk_id": self.chunk_id,
+            "document_id": self.document_id,
+            "document_name": self.document_name,
+            "page_from": self.page_from,
+            "page_to": self.page_to,
+            "snippet": self.snippet,
+            "score": round(self.score, 6),
+            "retrievers": self.retrievers,
+        }
+
+
+def build_context(chunks: list[ScoredChunk], *, max_chars: int = 1800) -> str:
+    """Render retrieved passages as numbered sources.
+
+    Each source carries its filename and page range, which lets the model cite
+    naturally ("the resume lists ... [2]") and gives the reader something
+    checkable even before clicking through.
+    """
+    blocks: list[str] = []
+    for i, chunk in enumerate(chunks, start=1):
+        pages = (
+            f"p.{chunk.page_from}"
+            if chunk.page_from == chunk.page_to
+            else f"pp.{chunk.page_from}-{chunk.page_to}"
+        )
+        body = chunk.text.strip()
+        if len(body) > max_chars:
+            body = body[:max_chars].rsplit(" ", 1)[0] + " ..."
+        blocks.append(f"[{i}] {chunk.document_name} ({pages})\n{body}")
+    return "\n\n".join(blocks)
+
+
+def build_turns(
+    question: str,
+    chunks: list[ScoredChunk],
+    history: list[ChatTurn] | None = None,
+    *,
+    max_history: int = 6,
+) -> list[ChatTurn]:
+    turns: list[ChatTurn] = [ChatTurn("system", SYSTEM_PROMPT)]
+    if history:
+        # Keep the tail only: older turns add tokens without improving grounding,
+        # and on a 3B local model the context budget is the binding constraint.
+        turns.extend(history[-max_history:])
+    turns.append(
+        ChatTurn(
+            "user",
+            f"Sources:\n\n{build_context(chunks)}\n\n"
+            f"Question: {question}",
+        )
+    )
+    return turns
+
+
+def extract_citations(answer: str, chunks: list[ScoredChunk]) -> list[Citation]:
+    """Map the markers the model actually used back to real chunks.
+
+    Out-of-range markers are dropped: the model occasionally cites a source
+    number that was never supplied, and surfacing that would be a fabricated
+    reference.
+    """
+    used: list[int] = []
+    for match in CITATION.finditer(answer):
+        n = int(match.group(1))
+        if 1 <= n <= len(chunks) and n not in used:
+            used.append(n)
+
+    citations: list[Citation] = []
+    for marker in used:
+        chunk = chunks[marker - 1]
+        snippet = " ".join(chunk.text.split())
+        citations.append(
+            Citation(
+                marker=marker,
+                chunk_id=chunk.chunk_id,
+                document_id=chunk.document_id,
+                document_name=chunk.document_name,
+                page_from=chunk.page_from,
+                page_to=chunk.page_to,
+                snippet=snippet[:320] + (" ..." if len(snippet) > 320 else ""),
+                score=chunk.score,
+                retrievers=chunk.contributions,
+            )
+        )
+    return citations
+
+
+def count_invented_markers(answer: str, n_sources: int) -> int:
+    """How many citations pointed at sources that were never supplied.
+
+    Logged per answer: a rising rate means the prompt is losing its grip on the
+    model, which is exactly the kind of regression that otherwise goes unnoticed.
+    """
+    return sum(
+        1 for m in CITATION.finditer(answer)
+        if not (1 <= int(m.group(1)) <= n_sources)
+    )
+
+
+async def answer_question(
+    *,
+    question: str,
+    chunks: list[ScoredChunk],
+    provider: LLMProvider,
+    settings: Settings,
+    history: list[ChatTurn] | None = None,
+) -> tuple[str, list[Citation], dict]:
+    """Returns (answer, citations, telemetry)."""
+    if not chunks:
+        return NO_CONTEXT_REPLY, [], {"sources": 0, "grounded": False}
+
+    turns = build_turns(question, chunks, history)
+    raw = (await provider.chat(turns, temperature=0.2)).strip()
+    answer = strip_prompt_leakage(raw)
+    leaked = answer != raw
+
+    citations = extract_citations(answer, chunks)
+    invented = count_invented_markers(answer, len(chunks))
+
+    telemetry = {
+        "sources": len(chunks),
+        "cited": len(citations),
+        "invented_markers": invented,
+        # An answer with no citation at all is not necessarily wrong, but it is
+        # not verifiable -- worth flagging to the user and to metrics.
+        "grounded": bool(citations),
+        "prompt_leaked": leaked,
+        "model": settings.chat_model,
+        "context_chars": sum(len(c.text) for c in chunks),
+    }
+    return answer, citations, telemetry

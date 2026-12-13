@@ -1,0 +1,45 @@
+# --- python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# --- virtualenvs (never commit) ---
+.venv/
+venv/
+env/
+
+# --- secrets: only .env.example is tracked ---
+.env
+.env.*
+!.env.example
+
+# --- local data & artifacts ---
+backend/storage/
+*.db
+*.sqlite3
+*.faiss
+qdrant_storage/
+celerybeat-schedule*
+
+# --- node ---
+node_modules/
+dist/
+dist-ssr/
+.vite/
+*.local
+
+# --- editors / os ---
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# --- models (pulled at runtime, never vendored) ---
+models/
+*.gguf
