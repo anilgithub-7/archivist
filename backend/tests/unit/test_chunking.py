@@ -220,3 +220,114 @@ def test_normalise_of_whitespace_is_empty():
 def test_paragraph_separator_is_the_one_chunking_splits_on():
     """PARA_SEP exists because a heredoc once mangled the literal."""
     assert PARA_SEP == "\n\n"
+
+
+# ---- line structure is content -----------------------------------------
+
+
+CV_BLOCK = (
+    "EDUCATION \n"
+    "Bachelor's in Electronics And Communication Engineering, \n"
+    "04/2022 \n"
+    "Kathford International College of Engineering - Lalitpur \n"
+    "High School Diploma: 07/2016 \n"
+    "Little Angels' College - Satdobato, Lalitpur \n"
+)
+
+
+def test_normalise_keeps_line_breaks_between_records():
+    """A CV says what it means through layout. An earlier version joined every
+    newline not preceded by punctuation, welding the block into one run so
+    chunk boundaries landed mid-record."""
+    out = normalise(CV_BLOCK)
+    assert out.count("\n") >= 5
+    assert "EDUCATION\nBachelor's" in out
+
+
+def test_normalise_strips_spaces_before_a_newline():
+    """Trailing spaces defeat any lookbehind applied afterwards -- the
+    character before the newline is a space, never the punctuation the rule is
+    testing. PDF extraction leaves them on nearly every line."""
+    assert " \n" not in normalise("line one   \nline two   \n")
+
+
+def test_normalise_unwraps_a_wrapped_sentence():
+    """Mid-sentence breaks should still be joined: lowercase, then lowercase."""
+    assert normalise("the quick brown\nfox jumps") == "the quick brown fox jumps"
+
+
+def test_normalise_does_not_unwrap_across_a_record_boundary():
+    for text in ["04/2022\nKathford International", "Total: 50\nInvoice INV-1"]:
+        assert "\n" in normalise(text), text
+
+
+def test_oversized_paragraphs_are_cut_on_line_boundaries():
+    """A line break is the strongest boundary after a blank line, and in a CV
+    or an invoice it is the only one -- the records carry no sentence
+    punctuation at all."""
+    body = "\n".join(f"Record {i}: value {i}" for i in range(200))
+    chunks = chunk_pages([page(1, body)], chunk_tokens=128, overlap_tokens=24)
+    assert len(chunks) > 1
+    for c in chunks:
+        assert c.text.startswith("Record "), f"opens mid-record: {c.text[:40]!r}"
+        assert c.token_count <= 128
+
+
+def test_the_overlap_tail_carries_whole_lines():
+    body = "\n".join(f"Line {i} holding a short record" for i in range(60))
+    chunks = chunk_pages([page(1, body)], chunk_tokens=128, overlap_tokens=32)
+    assert len(chunks) > 1
+    for c in chunks[1:]:
+        assert c.text.startswith("Line "), f"tail cut mid-line: {c.text[:40]!r}"
+
+
+def test_a_record_and_its_label_stay_together_when_they_fit():
+    """The measured case: a retrieved chunk opened on "Electronics And
+    Communication Engineering, 04/2022" while "Bachelor's in" stayed behind in
+    the previous chunk, so the only qualification word the model could see was
+    "High School Diploma:"."""
+    filler = "\n".join(f"Earlier line {i} of prose text here" for i in range(40))
+    chunks = chunk_pages(
+        [page(1, filler + "\n" + CV_BLOCK.strip())],
+        chunk_tokens=128,
+        overlap_tokens=48,
+    )
+    holding = [c for c in chunks if "Kathford" in c.text]
+    assert holding
+    assert any("Bachelor" in c.text for c in holding), (
+        "the institution is retrievable without the qualification that labels it"
+    )
+
+
+def test_the_overlap_tail_starts_at_a_heading_when_one_is_in_range():
+    """A tail opening partway through a record creates a partial copy that
+    competes with the complete copy in the previous chunk -- and tends to win,
+    being shorter and denser in the query's terms. Starting the tail at a
+    section boundary leaves exactly one copy of each record."""
+    body = (
+        "\n".join(f"Intro line {i} with some words" for i in range(30))
+        + "\nEDUCATION"
+        + "\nBachelor's in Electronics And Communication Engineering,"
+        + "\n04/2022"
+        + "\nKathford International College of Engineering - Lalitpur"
+        + "\nPROJECTS"
+        + "\n" + "\n".join(f"Project {i} description line" for i in range(20))
+    )
+    chunks = chunk_pages([page(1, body)], chunk_tokens=160, overlap_tokens=48)
+    holding = [c for c in chunks if "Kathford" in c.text]
+    assert holding, "the record vanished"
+    for c in holding:
+        assert "Bachelor" in c.text, (
+            f"a chunk holds the institution without its qualification: {c.text[:60]!r}"
+        )
+
+
+def test_heading_detection_is_narrow():
+    from app.services.chunking import _looks_like_heading
+
+    assert _looks_like_heading("EDUCATION")
+    assert _looks_like_heading("WORK EXPERIENCE")
+    assert not _looks_like_heading("This is an ordinary sentence of prose.")
+    assert not _looks_like_heading("a lowercase line")
+    assert not _looks_like_heading("04/2022")          # no letters
+    assert not _looks_like_heading("THIS IS A VERY LONG SHOUTED SENTENCE OF MANY WORDS")

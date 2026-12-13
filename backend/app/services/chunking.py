@@ -71,11 +71,29 @@ def sha256_file(path: Path) -> str:
 
 
 def normalise(text: str) -> str:
+    """Tidy extracted text while keeping the document's line structure.
+
+    Line structure is content. A CV, an invoice or a table says what it means
+    through its layout, and a run of lines welded into one paragraph loses the
+    association between a label and the value under it.
+    """
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = _WHITESPACE.sub(" ", text)
+    # Strip spaces sitting before a newline. PDF extraction leaves them on
+    # nearly every line, and they defeat any lookbehind applied afterwards --
+    # the character before the newline is a space, never the punctuation the
+    # rule is trying to test.
+    text = re.sub(r" +\n", "\n", text)
     # Join hyphenated line breaks that PDF extraction leaves behind.
     text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)
-    text = re.sub(r"(?<![\n.!?:;])\n(?![\n])", " ", text)
+    # Unwrap only a line that is plainly mid-sentence: lowercase or a comma
+    # before the break, lowercase after. An earlier version joined every
+    # newline that was not preceded by punctuation, which flattened a CV's
+    # education block -- "Bachelor's in ...", "04/2022", "Kathford
+    # International College" -- into one run, so chunk boundaries landed
+    # mid-record and a retrieved chunk could open with a value whose label had
+    # been left behind.
+    text = re.sub(r"(?<=[a-z,])\n(?=[a-z])", " ", text)
     return _MULTI_NEWLINE.sub("\n\n", text).strip()
 
 
@@ -192,9 +210,8 @@ def chunk_pages(
             )
         )
         # Carry a tail forward so a fact straddling the boundary stays
-        # findable from either side. It belongs to the page it came from.
-        tail = _tail_tokens(body, overlap_tokens) if overlap_tokens else ""
-        buffer = [(tail, max(pages_in))] if tail else []
+        # findable from either side.
+        buffer = _overlap_tail(buffer, overlap_tokens) if overlap_tokens else []
 
     for text, page_no in units:
         if buffer and not fits([*buffer, (text, page_no)]):
@@ -210,20 +227,93 @@ def chunk_pages(
     return chunks
 
 
+def _overlap_tail(
+    entries: list[tuple[str, int]], overlap_tokens: int
+) -> list[tuple[str, int]]:
+    """The tail of a finished chunk, to be carried into the next one.
+
+    Whole units wherever possible, not a slice of the joined text. A unit is a
+    paragraph: the smallest span that still means something on its own. Slicing
+    the joined text by word count cuts wherever the budget happens to land, and
+    a chunk that opens mid-record has lost the words that gave the record its
+    sense.
+
+    Measured on a real CV: the education entry reads "Bachelor's in Electronics
+    And Communication Engineering, 04/2022, Kathford ...". A word-level tail
+    began at "Electronics And Communication Engineering", stranding "Bachelor's
+    in" in the previous chunk. Retrieval returned the tail-led copy, so the only
+    qualification word the model could see was "High School Diploma:" further
+    down -- and that is what it answered with.
+
+    Falls back to a word-level slice only when no whole unit fits the overlap
+    budget, which is better than carrying nothing.
+    """
+    if not entries:
+        return []
+
+    # Never carry the entire chunk forward: the next chunk would repeat it
+    # wholesale, and a chunk whose every unit is carried makes no progress.
+    carried: list[tuple[str, int]] = []
+    for entry in reversed(entries[1:] if len(entries) > 1 else []):
+        candidate = [entry, *carried]
+        joined = PARA_SEP.join(text for text, _ in candidate).strip()
+        if estimate_tokens(joined) > overlap_tokens:
+            break
+        carried = candidate
+
+    if carried:
+        return carried
+
+    # No whole unit fits. Slice the last one, which at least keeps the words
+    # nearest the boundary reachable from both sides.
+    last_text, last_page = entries[-1]
+    tail = _tail_tokens(last_text, overlap_tokens)
+    return [(tail, last_page)] if tail else []
+
+
+def _looks_like_heading(line: str) -> bool:
+    """A short, fully upper-case line, as sections are written in CVs and forms.
+
+    Deliberately narrow. A heuristic that fires too readily would fragment
+    ordinary prose, and the cost of missing one is only the old behaviour.
+    """
+    words = line.split()
+    if not (1 <= len(words) <= 6):
+        return False
+    if not any(c.isalpha() for c in line):
+        return False
+    return line == line.upper() and not line.endswith((".", "!", "?", ","))
+
+
+def _heading_cut(lines: list[str], budget: int) -> int | None:
+    """Where to break `lines` so a heading starts the next piece, or None.
+
+    Only worth doing if enough content stays behind -- cutting at a heading two
+    lines in would leave a stub and push nearly a full budget's worth forward,
+    which costs more than the tidier boundary is worth.
+    """
+    for i in range(len(lines) - 1, 0, -1):
+        if not _looks_like_heading(lines[i]):
+            continue
+        kept = estimate_tokens("\n".join(lines[:i]))
+        deferred = estimate_tokens("\n".join(lines[i:]))
+        if kept >= budget // 2 and deferred <= budget:
+            return i
+    return None
+
+
 def _split_oversized(
     paragraph: str, chunk_tokens: int, *, overlap_tokens: int = 0
 ) -> list[str]:
     """Break a too-large paragraph into pieces that each fit the budget.
 
-    Sentences first, then words, then raw characters. The character pass is not
-    hypothetical: text with no spaces at all -- CJK prose, a base64 blob, a
-    minified script -- has exactly one "word", so a word-level wrap returns it
-    whole and the chunk lands many times over budget.
+    Lines first. A line break is the strongest boundary a document gives after
+    a blank line, and in a CV, an invoice or a table it is the only one -- the
+    records carry no sentence punctuation at all. Cutting elsewhere leaves a
+    piece opening on a value whose label stayed behind.
 
-    Like the packing loop, this measures the *joined* candidate rather than a
-    running sum of per-sentence estimates -- summing a non-additive estimate is
-    what let a produced group sit a few tokens over budget, which then became
-    an over-budget chunk because a lone unit is always accepted.
+    A line too large on its own then falls to sentences, words and finally raw
+    characters; see `_split_long_line`.
 
     `overlap_tokens` is reserved headroom, not a budget increase: pieces are
     cut to `chunk_tokens - overlap_tokens` so a carried tail can still sit
@@ -233,7 +323,45 @@ def _split_oversized(
     out: list[str] = []
     current: list[str] = []
 
-    for sentence in _SENTENCE.split(paragraph):
+    for raw_line in paragraph.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        # Measure the joined candidate, never a running sum of per-line
+        # estimates: estimate_tokens is a max() of a word- and a char-based
+        # figure, so it is non-additive and summing it drifts over budget.
+        if current and estimate_tokens("\n".join([*current, line])) > budget:
+            # Prefer to break before a heading rather than wherever the budget
+            # happens to run out, so a section stays whole.
+            cut = _heading_cut(current, budget)
+            if cut is None:
+                out.append("\n".join(current))
+                current = []
+            else:
+                out.append("\n".join(current[:cut]))
+                current = current[cut:]
+
+        if estimate_tokens(line) > budget:
+            if current:
+                out.append("\n".join(current))
+                current = []
+            out.extend(_split_long_line(line, budget))
+            continue
+
+        current.append(line)
+
+    if current:
+        out.append("\n".join(current))
+    return [piece.strip() for piece in out if piece.strip()]
+
+
+def _split_long_line(line: str, budget: int) -> list[str]:
+    """One line that exceeds the budget: sentences, then words, then characters."""
+    out: list[str] = []
+    current: list[str] = []
+
+    for sentence in _SENTENCE.split(line):
         sentence = sentence.strip()
         if not sentence:
             continue
@@ -269,7 +397,7 @@ def _split_oversized(
 
     if current:
         out.append(" ".join(current))
-    return [s.strip() for s in out if s.strip()]
+    return [piece.strip() for piece in out if piece.strip()]
 
 
 def _split_on_characters(text: str, budget: int) -> list[str]:
@@ -284,12 +412,37 @@ def _split_on_characters(text: str, budget: int) -> list[str]:
 
 
 def _tail_tokens(text: str, overlap_tokens: int) -> str:
-    """Last ~overlap_tokens worth of words.
+    """The last ~overlap_tokens worth of `text`, cut at a boundary if there is one.
 
-    Trims against `estimate_tokens` rather than assuming a words-per-token
-    ratio: long words make a fixed word count overshoot the budget, which was
-    pushing finished chunks past `chunk_tokens`.
+    Whole trailing lines wherever they fit, because a chunk that opens halfway
+    through a record has lost the label that record hung on. Falls back to a
+    word-level slice, trimmed against `estimate_tokens` rather than an assumed
+    words-per-token ratio: long words make a fixed word count overshoot, which
+    was pushing finished chunks past `chunk_tokens`.
     """
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    if len(lines) > 1:
+        carried: list[str] = []
+        # Never the whole text: the next chunk would repeat it wholesale.
+        for line in reversed(lines[1:]):
+            candidate = [line, *carried]
+            if estimate_tokens("\n".join(candidate)) > overlap_tokens:
+                break
+            carried = candidate
+        if carried:
+            # Start the tail at a section heading when one falls inside it.
+            # Otherwise the carried copy opens partway through a record and
+            # competes with the complete copy in the previous chunk -- and it
+            # tends to win, being shorter and denser in the query's terms.
+            # Measured: a chunk opening at "04/2022 / Kathford International
+            # College" outranked the chunk holding "Bachelor's in Electronics
+            # And Communication Engineering, 04/2022, Kathford ...", so the
+            # model never saw the qualification.
+            for i, line in enumerate(carried):
+                if _looks_like_heading(line):
+                    return "\n".join(carried[i:])
+            return "\n".join(carried)
+
     words = text.split()
     if not words:
         return ""

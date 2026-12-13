@@ -353,15 +353,34 @@ state of the system:
    readily as its format, so the content must be something no real question
    can collide with.
 
-2. **An overlap tail severed a record from its label.** The education chunk
-   that retrieval returned begins mid-entry at "Electronics And Communication
-   Engineering, 04/2022 Kathford ..." -- the words "Bachelor's in" sit only in
-   the *preceding* chunk, which did not make the top 3. Of what the model could
-   see, the only line carrying a qualification word was "High School Diploma:",
-   so it answered with that. The answer was grounded and checkable, just
-   incomplete. Unfixed. Overlap exists to keep a straddling fact findable from
-   either side, and it does -- but the tail-led copy can be the one retrieved,
-   and it lacks the lead-in that gives the record its meaning.
+2. **An overlap tail severed a record from its label.** Asked what degree the
+   CV holds, the answer named the *high school* diploma. Three faults
+   compounded, and all three are now fixed:
+
+   - `normalise` destroyed the document's line structure. It joined any newline
+     not preceded by punctuation -- but PDF extraction leaves a space before
+     every newline, so the lookbehind never fired, and CV records end with no
+     punctuation anyway. Page 2 arrived as one 2019-character run with **zero**
+     newlines, from 34 in the raw extract. Line structure is content: a CV says
+     what it means through layout.
+   - Oversized paragraphs were cut by word count. They are now cut on line
+     boundaries first, so no chunk opens partway through a record.
+   - The overlap tail was a word-level slice. It now carries whole lines, and
+     starts at a section heading when one falls inside it. Without that, the
+     carried copy opened at "04/2022 / Kathford International College" while
+     "Bachelor's in Electronics And Communication Engineering" stayed behind --
+     and the partial copy **outranked** the complete one, being shorter and
+     denser in the query's terms. There is now exactly one copy of each record.
+
+   Measured before and after, same question, same model:
+
+   | | Answer |
+   |---|---|
+   | Before | "a High School Diploma from Little Angels' College [2]" |
+   | After | "a Bachelor's degree in Electronics and Communication Engineering [3]" |
+
+   Chunk openings went from mid-record (`"04/2022"`) to section starts
+   (`"ANIL THAPA"`, `"PROJECTS"`, `"RECOMMENDATIONS"`).
 
 3. **A CV header outranked employment history** for "BACKEND DEVELOPER". The
    page-1 title block is a dense match for the role name; page 2 holds the
