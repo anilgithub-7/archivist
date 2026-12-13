@@ -19,8 +19,11 @@ import re
 from dataclasses import dataclass, field
 
 from app.core.config import Settings
+from app.core.logging import get_logger
 from app.llm.base import ChatTurn, LLMProvider
 from app.retrieval.base import ScoredChunk
+
+log = get_logger("chat")
 
 CITATION = re.compile(r"\[(\d{1,2})\]")
 
@@ -49,12 +52,27 @@ Rules:
 - Answer every part of the question. If it asks for dates, give the dates.
 - Quote names, numbers and dates exactly as the source writes them.
 - If the sources lack the answer, say what is missing. Do not guess.
+- Answer only about the exact thing the question names. If the sources never
+  name that thing, say so plainly -- even when they state a similar-looking
+  figure for something else. A value the sources give for one thing is never an
+  answer about a different thing. Relabelling a real figure to fit the question
+  is the worst error you can make, because the citation makes it look verified.
 - Output the answer prose and nothing else. Never write the words "Sources:",
   "Question:" or "Answer:", and never repeat the source list back.
 - Be concise. Do not restate the question or narrate your process.
 - Nothing from the worked example above is a fact about these sources. Never
   reuse its names, numbers or subject matter in an answer.
 """
+
+# The "exact thing the question names" rule exists because of a measured
+# failure distinct from example contamination. Asked for a "warranty period"
+# about a document that defines a loan period, qwen2.5:3b answered "the warranty
+# period for loans is 21 days [1]" -- a real number from a real source, wearing
+# a label the source never used. Asked for an "insurance excess" where the
+# source set a fine threshold, it did the same. Asked about staff annual leave,
+# with no adjacent figure to grab, it refused correctly. So the trigger is a
+# semantically near value, not an absent answer: the model would rather relabel
+# than refuse. See docs/RETRIEVAL.md.
 
 # The worked example's subject matter is chosen to be inert. An earlier version
 # used a university degree, and a 3B model asked "what degree does he hold?"
@@ -114,6 +132,19 @@ NO_CONTEXT_REPLY = (
     "match your question - either no documents have finished processing, or the "
     "question is about something they do not cover."
 )
+
+OFF_SOURCE_REPLY = (
+    "These sources do not cover that. I started to answer from the citation "
+    "example built into my instructions rather than from your documents, which "
+    "would have been a fabrication, so I stopped."
+)
+
+#: Distinctive vocabulary of the worked example in SYSTEM_PROMPT. Asked about
+#: the example's own subject matter, a 3B model answers from it: the example is
+#: the only text in the entire prompt that mentions a valve, so a question about
+#: valves retrieves it. Rewording the instruction does not help -- measured, not
+#: assumed, see docs/RETRIEVAL.md. The leak is detected instead.
+EXAMPLE_TOKENS = ("kessel", "12 bar", "crates of forty")
 
 
 @dataclass
@@ -220,6 +251,24 @@ def extract_citations(answer: str, chunks: list[ScoredChunk]) -> list[Citation]:
     return citations
 
 
+def rests_on_the_example(answer: str, chunks: list[ScoredChunk]) -> bool:
+    """Whether the answer came from the prompt's worked example, not the sources.
+
+    Fires only for a token that is in the answer and in none of the supplied
+    sources. That asymmetry is what makes it safe: a notebook that genuinely
+    discusses the Kessel-9 valve puts the token in the sources too, and the
+    check stays silent rather than refusing a legitimate answer.
+    """
+    lowered = answer.lower()
+    found = [t for t in EXAMPLE_TOKENS if t in lowered]
+
+    if not found:
+        return False
+
+    corpus = " ".join(c.text for c in chunks).lower()
+    return any(t not in corpus for t in found)
+
+
 def count_invented_markers(answer: str, n_sources: int) -> int:
     """How many citations pointed at sources that were never supplied.
 
@@ -249,6 +298,23 @@ async def answer_question(
     answer = strip_prompt_leakage(raw)
     leaked = answer != raw
 
+    if rests_on_the_example(answer, chunks):
+        log.warning(
+            "answer_rested_on_prompt_example",
+            question=question[:120],
+            answer=answer[:160],
+        )
+        return OFF_SOURCE_REPLY, [], {
+            "sources": len(chunks),
+            "cited": 0,
+            "invented_markers": 0,
+            "grounded": False,
+            "prompt_leaked": leaked,
+            "example_leak": True,
+            "model": settings.chat_model,
+            "context_chars": sum(len(c.text) for c in chunks),
+        }
+
     citations = extract_citations(answer, chunks)
     invented = count_invented_markers(answer, len(chunks))
 
@@ -260,6 +326,7 @@ async def answer_question(
         # not verifiable -- worth flagging to the user and to metrics.
         "grounded": bool(citations),
         "prompt_leaked": leaked,
+        "example_leak": False,
         "model": settings.chat_model,
         "context_chars": sum(len(c.text) for c in chunks),
     }

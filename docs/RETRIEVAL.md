@@ -351,7 +351,10 @@ state of the system:
    inert subject matter (a valve's pressure rating) that nobody would ask
    about. The lesson generalises: a few-shot example teaches its *content* as
    readily as its format, so the content must be something no real question
-   can collide with.
+   can collide with. **That last claim turned out to be wrong** -- a question
+   *can* collide with the valve, and item 6 below is what happened when one
+   did. Choosing inert content reduces the collision rate; it does not
+   eliminate it.
 
 2. **An overlap tail severed a record from its label.** Asked what degree the
    CV holds, the answer named the *high school* diploma. Three faults
@@ -386,10 +389,49 @@ state of the system:
    page-1 title block is a dense match for the role name; page 2 holds the
    actual job. Lexical matching cannot tell a label from a fact. A cross-encoder
    reads enough context to distinguish them.
-2. **A degree question cited page 1 while education is on page 3**, at
+4. **A degree question cited page 1 while education is on page 3**, at
    `FINAL_TOP_K=3`. The right passage was retrieved and fell outside the final
    window — a recall-at-k problem, fixed by raising `FINAL_TOP_K` at the cost of
    prompt length and latency.
+
+5. **An absent concept was answered with the nearest present figure.** Asked
+   *"what is the warranty period?"* about a document defining a 21-day loan
+   period, `qwen2.5:3b-instruct` answered *"the warranty period for loans is 21
+   days [1]"*. Asked for an *"insurance excess"* where the source set a 5-pound
+   fine threshold, it produced *"the insurance excess ... is 5 pounds for any
+   single item [1]"*. Both are real numbers, from a real source, under labels
+   the source never used -- the citation makes the error look verified.
+
+   The trigger is specifically a **semantically adjacent figure**, not an
+   absent answer. The control case proves it: asked *"how many days of annual
+   leave do staff get?"*, with nothing nearby to grab, the same model refused
+   correctly. The prompt already said "if the sources lack the answer, say what
+   is missing" and the model obeyed it whenever there was nothing to relabel.
+
+   **Fixed** by a rule naming the mechanism -- answer only about the exact
+   thing the question names, and never relabel a figure the sources give for
+   something else. Four cases are now regression-tested against a live model in
+   `tests/integration/test_llm_grounding.py`.
+
+6. **The worked example still wins when the question is about its subject.**
+   Asked *"what is the valve rated to, and how is it packed?"* against the
+   archive-regulations fixture, the model replied *"The Kessel-9 valve is rated
+   to 12 bar [1], and it ships in crates of forty [1]"* -- the example, verbatim,
+   with a citation to a source about reading-room hours.
+
+   Rewording did not help. Removing the quoted question from the example and
+   restating it as a hypothetical changed nothing: the example is the only text
+   in the entire prompt that mentions a valve, so a question about valves
+   retrieves it. This is not a failure of instruction-following that a firmer
+   instruction can fix.
+
+   **Fixed mechanically** rather than by persuasion. `rests_on_the_example()`
+   flags any answer containing the example's distinctive vocabulary when that
+   vocabulary appears in **none** of the supplied sources; the answer is
+   replaced and `example_leak` is set in telemetry. The asymmetry is what makes
+   it safe -- a notebook that genuinely discusses the Kessel-9 valve has the
+   token in its sources, so the check stays silent and a legitimate answer is
+   never refused.
 
 Three and four are the same underlying issue: with a small `k` and a small
 model the ranking has to be right, because there is no room for the model to
@@ -397,6 +439,14 @@ recover from a near-miss. One and two are different in kind, and more
 instructive -- in both, retrieval worked and the *answer* was still wrong, once
 because the prompt taught the model a fact and once because a chunk boundary
 took a label away from the record it belonged to.
+
+Five and six belong with one and two: retrieval was correct every time and the
+generation step was still wrong. Taken together they are the argument for
+testing the prompt against a real model. All 182 of the other tests run against
+a fake provider that returns a canned string, so every one of these four bugs
+sat behind a fully green suite. The thirteen `llm`-marked tests exist because a
+prompt is the only part of this system with no type signature, no exception on
+misuse, and no way to fail loudly.
 
 ### Not implemented
 

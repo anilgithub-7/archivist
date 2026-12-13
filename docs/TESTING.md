@@ -13,10 +13,18 @@ reasons rather than missing services.
 | | Tests | Covers |
 |---|---|---|
 | `tests/unit/test_security.py` | 30 | PASETO issue/verify, Argon2id, opaque tokens |
-| `tests/unit/test_chunking.py` | 26 | token budget, page attribution, overlap |
+| `tests/unit/test_chunking.py` | 35 | token budget, page attribution, overlap |
 | `tests/unit/test_retrieval.py` | 46 | BM25, TF-IDF, RRF, reranking, FAISS |
 | `tests/unit/test_chat.py` | 36 | prompt assembly, leakage, citations |
 | `tests/integration/test_api.py` | 35 | every endpoint over HTTP, auth, ownership |
+| `tests/integration/test_llm_grounding.py` | 13 | prompt faithfulness, against a live model |
+
+182 run anywhere. The 13 `llm` ones need Ollama and are skipped by default:
+
+```bash
+pytest                                  # 182 passed, 13 skipped
+ARCHIVIST_TEST_LLM=1 pytest             # 195 passed
+```
 
 ## What the fakes replace
 
@@ -28,6 +36,17 @@ results for it are in [RETRIEVAL.md](RETRIEVAL.md).
 
 Tests needing a live Ollama are marked `llm` and skipped unless
 `ARCHIVIST_TEST_LLM=1`.
+
+That gap mattered more than it looks. A fake provider returns a canned string,
+so the prompt -- the only thing standing between a retrieved passage and a
+fabricated answer -- had no coverage at all while the suite was green. Two
+bugs lived there: the model relabelling an adjacent figure to fit a question it
+could not answer, and the prompt's own worked example being served as a cited
+fact. Both are in [RETRIEVAL.md](RETRIEVAL.md) under known failures, items 5
+and 6, and both are now regression-tested.
+
+A prompt has no type signature, raises nothing on misuse, and cannot fail
+loudly. Asserting on it against a real model is the only way it gets tested.
 
 ## Three things the tests found
 
