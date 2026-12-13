@@ -35,12 +35,13 @@ CITATION FORMAT IS MANDATORY. Every sentence that states a fact must end with
 the source number in square brackets. An answer containing no brackets is
 wrong, however correct its content.
 
-Worked example, for format only. Given a source reading "Bachelor of Science in
-Geology, University of Otago, completed March 2019." numbered [1], and the
-question "Where did she study, and when did she finish?", the entire correct
-output is exactly this one line:
+Worked example, for format only. The subject matter below is deliberately
+unrelated to anything you will be asked -- copy its SHAPE, never its content.
+Given a source numbered [1] reading "The Kessel-9 valve is rated to 12 bar and
+ships in crates of forty." and the question "What is the valve rated to, and
+how is it packed?", the entire correct output is exactly this one line:
 
-She studied Geology at the University of Otago [1], finishing in March 2019 [1].
+The Kessel-9 valve is rated to 12 bar [1], and it ships in crates of forty [1].
 
 Rules:
 - Use only the sources. Never add outside knowledge.
@@ -51,7 +52,16 @@ Rules:
 - Output the answer prose and nothing else. Never write the words "Sources:",
   "Question:" or "Answer:", and never repeat the source list back.
 - Be concise. Do not restate the question or narrate your process.
+- Nothing from the worked example above is a fact about these sources. Never
+  reuse its names, numbers or subject matter in an answer.
 """
+
+# The worked example's subject matter is chosen to be inert. An earlier version
+# used a university degree, and a 3B model asked "what degree does he hold?"
+# answered with the example's degree and university verbatim, citing a source
+# that said nothing of the kind -- a confident, cited fabrication. A few-shot
+# example teaches content as readily as it teaches format, so its content must
+# be something nobody would ever ask about.
 
 #: Scaffolding a small model sometimes copies out of the prompt. Stripped
 #: defensively: the instruction above usually suffices, but a 3B model imitating

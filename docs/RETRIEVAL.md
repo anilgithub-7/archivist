@@ -342,7 +342,28 @@ generation latency, so a knob change can be evaluated in under a second.
 Observed in this session, unfixed, and recorded because they are the honest
 state of the system:
 
-1. **A CV header outranked employment history** for "BACKEND DEVELOPER". The
+1. **A few-shot example contaminated the answers.** The prompt's worked example
+   used a university degree ("Bachelor of Science in Geology, University of
+   Otago"). Asked *"what degree does he hold?"*, the model answered with the
+   example's degree and university verbatim and cited a source that said
+   nothing of the kind -- a confident, cited fabrication, which is the worst
+   failure this system can produce. **Fixed** by replacing the example with
+   inert subject matter (a valve's pressure rating) that nobody would ask
+   about. The lesson generalises: a few-shot example teaches its *content* as
+   readily as its format, so the content must be something no real question
+   can collide with.
+
+2. **An overlap tail severed a record from its label.** The education chunk
+   that retrieval returned begins mid-entry at "Electronics And Communication
+   Engineering, 04/2022 Kathford ..." -- the words "Bachelor's in" sit only in
+   the *preceding* chunk, which did not make the top 3. Of what the model could
+   see, the only line carrying a qualification word was "High School Diploma:",
+   so it answered with that. The answer was grounded and checkable, just
+   incomplete. Unfixed. Overlap exists to keep a straddling fact findable from
+   either side, and it does -- but the tail-led copy can be the one retrieved,
+   and it lacks the lead-in that gives the record its meaning.
+
+3. **A CV header outranked employment history** for "BACKEND DEVELOPER". The
    page-1 title block is a dense match for the role name; page 2 holds the
    actual job. Lexical matching cannot tell a label from a fact. A cross-encoder
    reads enough context to distinguish them.
@@ -351,9 +372,12 @@ state of the system:
    window — a recall-at-k problem, fixed by raising `FINAL_TOP_K` at the cost of
    prompt length and latency.
 
-Both are the same underlying issue: with a small `k` and a small model, the
-ranking has to be right, because there is no room for the model to recover from
-a near-miss.
+Three and four are the same underlying issue: with a small `k` and a small
+model the ranking has to be right, because there is no room for the model to
+recover from a near-miss. One and two are different in kind, and more
+instructive -- in both, retrieval worked and the *answer* was still wrong, once
+because the prompt taught the model a fact and once because a chunk boundary
+took a label away from the record it belonged to.
 
 ### Not implemented
 
